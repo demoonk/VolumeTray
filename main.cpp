@@ -736,11 +736,14 @@ static void DoUpdateCheck(void)
     tag[tagLen] = 0;
 
     if (CompareVersions(tag, APP_VERSION_A) <= 0) {
-        // Релиза новее нет — пункт меню не добавляем.
+        // Релиза новее нет — пункт меню не добавляем; заодно сбрасываем
+        // устаревший g_update (релиз мог удалить/переместить с прошлого
+        // раза — иначе мёртвый пункт висел бы в меню до перезапуска).
         char buf[96];
         snprintf(buf, sizeof(buf), "update check: latest %s not newer than %s",
                  tag, APP_VERSION_A);
         if (g_debug) LogLine(buf);
+        PostMessageW(g_hWnd, WM_UPDATEINFO, 0, 0);
         return;
     }
 
@@ -1204,8 +1207,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_UPDATEINFO: {
         // Результат фоновой проверки обновлений (из потока UpdateCheckThread).
+        // ui == NULL — сброс: релиза новее нет, очистить устаревший пункт.
         UpdateInfo* ui = (UpdateInfo*)lp;
-        if (!ui) return 0;
         if (g_update) free(g_update);
         g_update = ui;
         return 0;
