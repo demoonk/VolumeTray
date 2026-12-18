@@ -51,8 +51,9 @@
 #define APP_NAME       L"VolumeTray"
 // Текущая версия. Должна совпадать с тегом последнего релиза GitHub
 // (v<версия>) — проверка обновлений сравнивает её с tag_name releases/latest.
-#define APP_VERSION_A  "1.1.3"
-#define APP_VERSION_W  L"1.1.3"
+#define APP_VERSION_A  "1.1.4"
+#define APP_VERSION_W  L"1.1.4"
+#define APP_NAME_A     "VolumeTray"
 #define TRAY_UID       1u
 #define WM_TRAYICON    (WM_APP + 1)
 #define WM_TRAYWORK    (WM_APP + 2)   // событие мыши из hook -> обработка в WndProc
@@ -101,6 +102,7 @@ static HHOOK      g_hHook;
 static NOTIFYICONDATAW g_nid = { sizeof(g_nid) };
 static WCHAR      g_iniPath[MAX_PATH];
 static WCHAR      g_exePath[MAX_PATH];
+static HANDLE     g_hMutex = NULL;   // single-instance; закрывается до перезапуска
 static UINT       g_uTaskbarCreated;
 static HICON      g_hIcon = NULL;       // для DestroyIcon при выходе
 static int        g_trayAdded = 0;      // первый NIM_ADD уже выполнен
@@ -168,6 +170,7 @@ typedef struct {
     const WCHAR* menuUpdate;        // %s — тег нового релиза
     const WCHAR* msgAlreadyRunning;
     const WCHAR* msgTrayIconFail;
+    const WCHAR* msgUpdateFail;     // %s — detail сбоя самообновления
 } UiStrings;
 
 static const WCHAR kRuFullscreen[] = L"Работать в полноэкранном режиме";
@@ -178,6 +181,9 @@ static const WCHAR kRuSwallow[]    = L"Гасить колесо (не пере�
 static const WCHAR kRuAutostart[]  = L"Запускать при старте Windows";
 static const WCHAR kRuExit[]       = L"Выход";
 static const WCHAR kRuUpdate[]     = L"Доступно обновление: %s";
+static const WCHAR kRuUpdateFail[] =
+    L"Не удалось установить обновление: %s\n\n"
+    L"Рабочая версия не тронута.";
 static const WCHAR kRuAlready[]    = L"VolumeTray уже запущен (иконка в трее).";
 static const WCHAR kRuTrayFail[] =
     L"Иконку в трее добавить не удалось: процесс работает с низким "
@@ -194,6 +200,9 @@ static const WCHAR kEnSwallow[]    = L"Swallow wheel (don't pass to system)";
 static const WCHAR kEnAutostart[]  = L"Start with Windows";
 static const WCHAR kEnExit[]       = L"Exit";
 static const WCHAR kEnUpdate[]     = L"Update available: %s";
+static const WCHAR kEnUpdateFail[] =
+    L"Update failed: %s\n\n"
+    L"The running version is untouched.";
 static const WCHAR kEnAlready[]    = L"VolumeTray is already running (see the tray icon).";
 static const WCHAR kEnTrayFail[] =
     L"Could not add the tray icon: the process runs at a low integrity "
@@ -204,10 +213,12 @@ static const WCHAR kEnTrayFail[] =
 static const UiStrings kRu = {
     kRuFullscreen, kRuMiddleMute, kRuSpeed, kRuReverse, kRuSwallow,
     kRuAutostart, kRuExit, kRuUpdate, kRuAlready, kRuTrayFail,
+    kRuUpdateFail,
 };
 static const UiStrings kEn = {
     kEnFullscreen, kEnMiddleMute, kEnSpeed, kEnReverse, kEnSwallow,
     kEnAutostart, kEnExit, kEnUpdate, kEnAlready, kEnTrayFail,
+    kEnUpdateFail,
 };
 
 static void DetectLanguage(void)
@@ -636,6 +647,7 @@ static void InstallHook(void)
 typedef struct {
     WCHAR tag[48];    // тег последнего релиза, напр. L"v1.2.0"
     WCHAR url[600];   // html_url страницы релиза
+    WCHAR downloadUrl[600];   // прямая ссылка на ассет VolumeTray.exe
 } UpdateInfo;
 
 static UpdateInfo* g_update = NULL;   // заполняется в WndProc, читается в ShowMenu
@@ -694,7 +706,7 @@ static void DoUpdateCheck(void)
         return;
     }
 
-    char json[8192];
+    char json[32768];
     DWORD total = 0, read = 0;
     while (total < sizeof(json) - 1 &&
            InternetReadFile(hUrl, json + total,
@@ -744,6 +756,26 @@ static void DoUpdateCheck(void)
     memcpy(url, hu, urlLen);
     url[urlLen] = 0;
 
+    // Прямая ссылка на ассет: browser_download_url в assets[]; если не
+    // нашли (JSON глубже буфера и т.п.) — конструируем из тега.
+    char dl[600];
+    dl[0] = 0;
+    const char* an = strstr(json, "\"name\":\"" APP_NAME_A ".exe\"");
+    const char* bu = an ? strstr(an, "\"browser_download_url\":\"") : NULL;
+    if (bu) {
+        bu += 24;   // strlen("\"browser_download_url\":\"")
+        const char* bend = strchr(bu, '"');
+        DWORD dlLen = bend ? (DWORD)(bend - bu) : 0;
+        if (dlLen > 0 && dlLen < 600) {
+            memcpy(dl, bu, dlLen);
+            dl[dlLen] = 0;
+        }
+    }
+    if (!dl[0])
+        snprintf(dl, sizeof(dl),
+                 "https://github.com/demoonk/VolumeTray/releases/download/%s/"
+                 APP_NAME_A ".exe", tag);
+
     UpdateInfo* ui = (UpdateInfo*)malloc(sizeof(UpdateInfo));
     if (!ui) return;
     ZeroMemory(ui, sizeof(*ui));
@@ -751,6 +783,8 @@ static void DoUpdateCheck(void)
                         (int)((sizeof(ui->tag) - 1) / sizeof(WCHAR)));
     MultiByteToWideChar(CP_UTF8, 0, url, -1, ui->url,
                         (int)((sizeof(ui->url) - 1) / sizeof(WCHAR)));
+    MultiByteToWideChar(CP_UTF8, 0, dl, -1, ui->downloadUrl,
+                        (int)((sizeof(ui->downloadUrl) - 1) / sizeof(WCHAR)));
     if (!PostMessageW(g_hWnd, WM_UPDATEINFO, 0, (LPARAM)ui)) free(ui);
     if (g_debug) {
         char buf[128];
@@ -768,6 +802,98 @@ static DWORD WINAPI UpdateCheckThread(LPVOID)
         DoUpdateCheck();
         Sleep(UPDATE_PERIOD_MS);
     }
+}
+
+// ------------------------------------------------------- самообновление -----
+
+// Клик по «Доступно обновление»: скачать ассет релиза во временный файл,
+// заменить текущий exe на месте и запустить новую копию. Перезаписать
+// работающий exe нельзя (файл занят), зато его можно переименовать —
+// поэтому схема: MoveFile в .old + копия нового на его место. На любом
+// сбое — откат .old обратно и сообщение; рабочая версия не тронута.
+//
+// Мьютекс single-instance закрываем ДО запуска новой копии: иначе новая
+// программа увидит ERROR_ALREADY_EXISTS и выйдет, пока старый процесс
+// ещё не успел умереть.
+static void DoSelfUpdate(void)
+{
+    if (!g_update || !g_update->downloadUrl[0]) return;
+
+    const UiStrings* s = S();
+    WCHAR detail[192];
+    WCHAR msg[320];
+    WCHAR tmpPath[MAX_PATH];
+    WCHAR dir[MAX_PATH];
+    WCHAR oldPath[MAX_PATH];
+    if (!GetTempPathW(MAX_PATH, dir)) return;
+    wsprintfW(tmpPath, L"%sVolumeTray-update-%lu.exe", dir, GetCurrentProcessId());
+    wsprintfW(oldPath, L"%s.old", g_exePath);
+
+    // --- 1. скачать ассет во временный файл ---
+    BOOL ok = TRUE;
+    DWORD total = 0, read = 0, written = 0;
+    char mz0 = 0, mz1 = 0;
+    HANDLE hFile = CreateFileW(tmpPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, NULL);
+    HINTERNET hInet = InternetOpenW(L"VolumeTray/" APP_VERSION_W,
+                                    INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+    HINTERNET hUrl = (hInet && hFile)
+        ? InternetOpenUrlW(hInet, g_update->downloadUrl, NULL, 0,
+                           INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0)
+        : NULL;
+    BOOL urlOk = (hUrl != NULL);
+    if (!hUrl) ok = FALSE;
+    char buf[65536];
+    while (ok) {
+        if (!InternetReadFile(hUrl, buf, sizeof(buf), &read)) { ok = FALSE; break; }
+        if (read == 0) break;   // конец потока
+        if (total == 0) { mz0 = buf[0]; mz1 = buf[1]; }
+        if (!WriteFile(hFile, buf, read, &written, NULL) || written != read) {
+            ok = FALSE;
+            break;
+        }
+        total += read;
+    }
+    if (hUrl)  InternetCloseHandle(hUrl);
+    if (hInet) InternetCloseHandle(hInet);
+    if (hFile) CloseHandle(hFile);
+    if (ok && (total < 100 * 1024 || mz0 != 'M' || mz1 != 'Z')) ok = FALSE;
+    if (!ok) {
+        if (!urlOk) wsprintfW(detail, L"download failed (err=%lu)", GetLastError());
+        else        wsprintfW(detail, L"downloaded file is not a VolumeTray executable");
+        DeleteFileW(tmpPath);
+        wsprintfW(msg, s->msgUpdateFail, detail);
+        MessageBoxW(NULL, msg, APP_NAME, MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    // --- 2. заменить exe на месте ---
+    DeleteFileW(oldPath);   // остатки прошлой неудачной попытки
+    if (!MoveFileW(g_exePath, oldPath)) {
+        wsprintfW(detail, L"cannot rename the running executable (err=%lu)",
+                  GetLastError());
+        DeleteFileW(tmpPath);
+        wsprintfW(msg, s->msgUpdateFail, detail);
+        MessageBoxW(NULL, msg, APP_NAME, MB_OK | MB_ICONERROR);
+        return;
+    }
+    if (!CopyFileW(tmpPath, g_exePath, FALSE)) {
+        MoveFileW(oldPath, g_exePath);   // откат
+        wsprintfW(detail, L"cannot write the new executable (err=%lu)",
+                  GetLastError());
+        DeleteFileW(tmpPath);
+        wsprintfW(msg, s->msgUpdateFail, detail);
+        MessageBoxW(NULL, msg, APP_NAME, MB_OK | MB_ICONERROR);
+        return;
+    }
+    DeleteFileW(tmpPath);
+
+    // --- 3. перезапуск: иконка, мьютекс, новая копия ---
+    if (g_debug) LogLine("update: exe replaced, restarting");
+    Shell_NotifyIconW(NIM_DELETE, &g_nid);
+    if (g_hMutex) { CloseHandle(g_hMutex); g_hMutex = NULL; }
+    ShellExecuteW(NULL, L"open", g_exePath, NULL, NULL, SW_SHOWNORMAL);
+    ExitProcess(0);
 }
 
 // ------------------------------------------------------------------ меню ----
@@ -853,8 +979,7 @@ static void ShowMenu()
     else if (cmd == IDM_REVERSE) { g_reverse ^= 1; SaveSetting(L"Reverse", g_reverse); }
     else if (cmd == IDM_SWALLOW) { g_swallow ^= 1; SaveSetting(L"Swallow", g_swallow); }
     else if (cmd == IDM_UPDATE) {
-        if (g_update && g_update->url[0])
-            ShellExecuteW(NULL, L"open", g_update->url, NULL, NULL, SW_SHOWNORMAL);
+        DoSelfUpdate();
     }
     else if (cmd == IDM_LOGIN) {
         SetLoginInRegistry(GetLoginFromRegistry() ? 0 : 1);
@@ -1096,8 +1221,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         case IDM_REVERSE: g_reverse ^= 1; SaveSetting(L"Reverse", g_reverse); break;
         case IDM_SWALLOW: g_swallow ^= 1; SaveSetting(L"Swallow", g_swallow); break;
         case IDM_UPDATE:
-            if (g_update && g_update->url[0])
-                ShellExecuteW(NULL, L"open", g_update->url, NULL, NULL, SW_SHOWNORMAL);
+            DoSelfUpdate();
             break;
         case IDM_LOGIN: SetLoginInRegistry(GetLoginFromRegistry() ? 0 : 1); break;
         case IDM_EXIT:  PostMessageW(hWnd, WM_CLOSE, 0, 0); break;
@@ -1214,10 +1338,10 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     }
 
     // Local\ (per-session) не требует привилегий, в отличие от Global\-namespace.
-    HANDLE hMutex = CreateMutexW(NULL, TRUE, L"Local\\" APP_NAME L".singleinstance");
-    if (!hMutex) return 0;
+    g_hMutex = CreateMutexW(NULL, TRUE, L"Local\\" APP_NAME L".singleinstance");
+    if (!g_hMutex) return 0;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        CloseHandle(hMutex);
+        CloseHandle(g_hMutex);
         // Второй экземпляр: не молча выходим, а сообщаем, что уже запущено.
         MessageBoxW(NULL, S()->msgAlreadyRunning,
                     L"VolumeTray", MB_OK | MB_ICONINFORMATION);
@@ -1232,6 +1356,11 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     WCHAR* dot = sep ? wcsrchr(sep, L'.') : NULL;
     if (dot) *dot = 0;
     lstrcatW(g_iniPath, L".ini");
+
+    // Остатки самообновления: exe прошлой версии под именем .old
+    WCHAR stalePath[MAX_PATH];
+    wsprintfW(stalePath, L"%s.old", g_exePath);
+    DeleteFileW(stalePath);
 
     // Fallback: пробуем записать маркер в папку exe; если нельзя
     // (например Program Files) — ini в %APPDATA%\VolumeTray.ini
@@ -1263,7 +1392,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     if (!IsProcessElevated()) {
         if (SelfElevate()) {
             LogLine("self-elevate requested, exiting");
-            CloseHandle(hMutex);
+            if (g_hMutex) { CloseHandle(g_hMutex); g_hMutex = NULL; }
             return 0;
         }
         LogLine("self-elevate failed");
@@ -1304,7 +1433,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     InstallHook();
 
     // Проверка обновлений: отдельный поток, первый вопрос через минуту после
-    // запуска, далее раз в неделю. Message loop не блокирует.
+    // запуска, далее раз в час. Message loop не блокирует.
     CreateThread(NULL, 0, UpdateCheckThread, NULL, 0, NULL);
 
     // MSG loop (нужен и для WH_MOUSE_LL, и для меню)
@@ -1316,6 +1445,6 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
 
     if (g_hHook) UnhookWindowsHookEx(g_hHook);
     if (g_hIcon) { DestroyIcon(g_hIcon); g_hIcon = NULL; }
-    CloseHandle(hMutex);
+    if (g_hMutex) { CloseHandle(g_hMutex); g_hMutex = NULL; }
     return 0;
 }

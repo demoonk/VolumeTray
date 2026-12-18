@@ -17,7 +17,7 @@ A small Windows utility (no console window — a hidden window plus a tray icon)
 
 Opens with the right button, the context-menu key, or the left button on the icon:
 
-- **Update available: vX.Y.Z** — appears at the top of the menu only when a release newer than the current version is out on GitHub; clicking it opens the release page (see "Updates via GitHub").
+- **Update available: vX.Y.Z** — appears at the top of the menu only when a release newer than the current version is out on GitHub; clicking it downloads the release asset, replaces the running exe in place and restarts the app (see "Updates via GitHub").
 - **Work in fullscreen mode** — toggles `Fullscreen`.
 - **Middle-click on taskbar — Mute** — toggles `MiddleMute`.
 - **Speed** — submenu `-6 … +6`, toggles `Speed` (checkmark on the current value).
@@ -85,7 +85,7 @@ A background thread checks the repository's
 first request — one minute after startup, then **once an hour**. The release
 `tag_name` is compared with `APP_VERSION` in [main.cpp](main.cpp) (numerically,
 by `X.Y.Z`, an optional `v` prefix); if the release is newer, the tray menu
-gains an "Update available: vX.Y.Z" item that opens the release page.
+gains an "Update available: vX.Y.Z" item: clicking it downloads the new release asset, replaces the exe in place and restarts the app; the old exe stays next to it as `VolumeTray.exe.old` until the next start.
 
 - Network/parsing errors are silent: with `Debug=1` they are logged (`update check: ...`),
   the menu item simply does not appear.
