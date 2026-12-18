@@ -1037,11 +1037,12 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         POINT p = rec->pt;
         if (passed) {
             if (rec->event == WM_MBUTTONUP) {
-                // Mute только над пустым местом: над кнопкой таскбара (UIA-цепь
-                // до корня «Taskbar») нажатие уходит самой кнопке — мы не
-                // вмешиваемся. Проверка здесь, в message loop: COM может быть
-                // медленным.
-                if (g_middleMute && !IsTaskbarButtonAt(p))
+                // Mute только над пустым местом ПОЛОСЫ ТАСКБАРА: вне полосы
+                // (пустой экран, окна приложений) средняя кнопка не наша;
+                // над кнопкой таскбара (UIA-цепь до корня «Taskbar») нажатие
+                // уходит самой кнопке — мы не вмешиваемся. Проверка здесь,
+                // в message loop: COM может быть медленным.
+                if (g_middleMute && IsShellTaskbarAt(p) && !IsTaskbarButtonAt(p))
                     sent = SendVolumeKey(VK_VOLUME_MUTE);
             } else {
                 // Скорость = число нажатий на одно движение колеса.
