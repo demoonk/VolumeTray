@@ -51,8 +51,8 @@
 #define APP_NAME       L"VolumeTray"
 // Текущая версия. Должна совпадать с тегом последнего релиза GitHub
 // (v<версия>) — проверка обновлений сравнивает её с tag_name releases/latest.
-#define APP_VERSION_A  "1.1.2"
-#define APP_VERSION_W  L"1.1.2"
+#define APP_VERSION_A  "1.1.3"
+#define APP_VERSION_W  L"1.1.3"
 #define TRAY_UID       1u
 #define WM_TRAYICON    (WM_APP + 1)
 #define WM_TRAYWORK    (WM_APP + 2)   // событие мыши из hook -> обработка в WndProc
@@ -626,12 +626,12 @@ static void InstallHook(void)
 // ------------------------------------------------------------- обновления ---
 
 // Фоновая проверка релизов на GitHub: один раз через минуту после запуска и
-// далее раз в неделю. Запрашивается releases/latest, tag_name сравнивается
+// далее раз в час. Запрашивается releases/latest, tag_name сравнивается
 // с APP_VERSION; если релиз новее, g_update заполняется (WM_UPDATEINFO) и в
 // меню появляется пункт «Доступно обновление» (открывает страницу релиза).
 
 #define UPDATE_INITIAL_CHECK_MS (60u * 1000u)
-#define UPDATE_PERIOD_MS        (7u * 24u * 3600u * 1000u)   // раз в неделю
+#define UPDATE_PERIOD_MS        (3600u * 1000u)              // раз в час
 
 typedef struct {
     WCHAR tag[48];    // тег последнего релиза, напр. L"v1.2.0"
@@ -760,7 +760,7 @@ static void DoUpdateCheck(void)
 }
 
 // Поток проверки: первый вопрос через минуту после запуска, далее — раз
-// в неделю. Поток живёт до выхода процесса (ExitProcess его снимает).
+// в час. Поток живёт до выхода процесса (ExitProcess его снимает).
 static DWORD WINAPI UpdateCheckThread(LPVOID)
 {
     for (;;) {
@@ -776,6 +776,12 @@ static void ShowMenu()
 {
     const UiStrings* s = S();
     HMENU m = CreatePopupMenu();
+
+    // Первая строка меню — версия программы (неактивная, informational).
+    WCHAR verLabel[64];
+    swprintf(verLabel, L"%s %s", APP_NAME, APP_VERSION_W);
+    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, verLabel);
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
 
     // Пункт обновления появляется только когда на GitHub релиз новее нашей
     // версии (g_update заполняется из фонового потока, WM_UPDATEINFO).

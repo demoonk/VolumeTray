@@ -79,7 +79,7 @@ Debug=1
 
 Отдельный поток проверяет [releases/latest](https://docs.github.com/rest/releases/releases#get-the-latest-release)
 репозитория (`api.github.com/repos/demoonk/VolumeTray/releases/latest`) через
-WinINet: первый запрос — через минуту после запуска, далее — **раз в неделю**.
+WinINet: первый запрос — через минуту после запуска, далее — **раз в час**.
 `tag_name` релиза сравнивается с `APP_VERSION` в [main.cpp](main.cpp) (численно,
 по `X.Y.Z`, допустим префикс `v`); если релиз новее — в трей-меню появляется
 пункт «Доступно обновление: vX.Y.Z», который открывает страницу релиза.

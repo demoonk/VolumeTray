@@ -82,7 +82,7 @@ menu and message strings are stored as ru/en pairs in `main.cpp` (`UiStrings`,
 A background thread checks the repository's
 [releases/latest](https://docs.github.com/rest/releases/releases#get-the-latest-release)
 (`api.github.com/repos/demoonk/VolumeTray/releases/latest`) via WinINet: the
-first request — one minute after startup, then **once a week**. The release
+first request — one minute after startup, then **once an hour**. The release
 `tag_name` is compared with `APP_VERSION` in [main.cpp](main.cpp) (numerically,
 by `X.Y.Z`, an optional `v` prefix); if the release is newer, the tray menu
 gains an "Update available: vX.Y.Z" item that opens the release page.
