@@ -7,11 +7,24 @@
 // устройству вывода по умолчанию (Bluetooth / USB Audio / HDMI монитора).
 
 #define WIN32_LEAN_AND_MEAN
+
+// Целевая ОС — Windows 10/11 (см. manifest.txt). В некоторых сборках MinGW
+// (напр. winlibs UCRT) значения по умолчанию ниже, из-за чего
+// SetProcessDpiAwarenessContext и GetCurrentProcessToken не объявляются.
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef WINVER
+#define WINVER 0x0A00
+#endif
+
 #include <windows.h>
 #include <winnt.h>
 #include <shellapi.h>
+#include <wininet.h>    // фоновая проверка обновлений через GitHub releases API
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>     // strstr/strchr/memcpy в разборе JSON релиза
 
 // Fallback для MinGW: эти константы есть в winuser.h/winnt.h MSVC, но не всегда в MinGW
 #ifndef KEY_SET
@@ -29,11 +42,25 @@
 #endif
 
 #define APP_NAME       L"VolumeTray"
+// Текущая версия. Должна совпадать с тегом последнего релиза GitHub
+// (v<версия>) — проверка обновлений сравнивает её с tag_name releases/latest.
+#define APP_VERSION_A  "1.1.0"
+#define APP_VERSION_W  L"1.1.0"
 #define TRAY_UID       1u
 #define WM_TRAYICON    (WM_APP + 1)
 #define WM_TRAYWORK    (WM_APP + 2)   // событие мыши из hook -> обработка в WndProc
+#define WM_UPDATEINFO  (WM_APP + 3)   // результат проверки обновления из фонового потока
 #ifndef WM_MOUSEHWHEEL
 #define WM_MOUSEHWHEEL 0x020E         // горизонтальное колесо (MS_HWHEEL)
+#endif
+#ifndef WM_MBUTTONDOWN
+#define WM_MBUTTONDOWN 0x0207
+#endif
+#ifndef WM_MBUTTONUP
+#define WM_MBUTTONUP   0x0208
+#endif
+#ifndef WM_MBUTTONDBLCLK
+#define WM_MBUTTONDBLCLK 0x0205
 #endif
 #define IDI_APPICON    101
 #define IDT_HOOKRETRY  2u               // id таймера переустановки хука
@@ -56,6 +83,10 @@
 // таскбаром ещё и скролит страницу / выкидывает ряд плиток.
 #define IDM_SWALLOW    1114
 
+// Пункт «Доступно обновление»: появляется в меню, когда на GitHub вышел
+// релиз новее APP_VERSION (см. DoUpdateCheck).
+#define IDM_UPDATE     1115
+
 static HINSTANCE  g_hInst;
 static HWND       g_hWnd;
 static HHOOK      g_hHook;
@@ -74,9 +105,15 @@ static int g_speed = 0;        // Скорость: число нажатий н
                                // Знак инвертирует направление (как колесо мыши).
 static int g_reverse = 0;      // Реверс колеса: галочка, меняет направление громкости
 static int g_swallow = 1;      // Гасить колесо/middle, если его обработала громкость
+
+// Локализация: язык меню и сообщений по языку Windows (см. DetectLanguage).
+enum { LANG_RU = 0, LANG_EN = 1 };
+static int g_lang = LANG_EN;
+
 static void LogLine(const char* line);
 static int AddTrayIcon(void);
 static void LoadIconAndTray(void);
+static void DetectLanguage(void);
 
 static const WCHAR* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
@@ -99,6 +136,78 @@ static void SaveSetting(const WCHAR* name, int val)
     WCHAR buf[8];
     wsprintfW(buf, L"%d", val);
     WritePrivateProfileStringW(L"Settings", name, buf, g_iniPath);
+}
+
+// ------------------------------------------------------------ локализация ---
+
+// Все строки интерфейса на двух языках. Язык выбирается по языку Windows
+// (GetUserDefaultUILanguage): русский UI -> русский, иначе английский.
+
+typedef struct {
+    const WCHAR* menuFullscreen;
+    const WCHAR* menuMiddleMute;
+    const WCHAR* menuSpeed;
+    const WCHAR* menuReverse;
+    const WCHAR* menuSwallow;
+    const WCHAR* menuAutostart;
+    const WCHAR* menuExit;
+    const WCHAR* menuUpdate;        // %s — тег нового релиза
+    const WCHAR* msgAlreadyRunning;
+    const WCHAR* msgTrayIconFail;
+} UiStrings;
+
+static const WCHAR kRuFullscreen[] = L"Работать в полноэкранном режиме";
+static const WCHAR kRuMiddleMute[] = L"Средняя кнопка на таскбаре — Mute";
+static const WCHAR kRuSpeed[]      = L"Скорость";
+static const WCHAR kRuReverse[]    = L"Реверс колеса";
+static const WCHAR kRuSwallow[]    = L"Гасить колесо (не передавать системе)";
+static const WCHAR kRuAutostart[]  = L"Запускать при старте Windows";
+static const WCHAR kRuExit[]       = L"Выход";
+static const WCHAR kRuUpdate[]     = L"Доступно обновление: %s";
+static const WCHAR kRuAlready[]    = L"VolumeTray уже запущен (иконка в трее).";
+static const WCHAR kRuTrayFail[] =
+    L"Иконку в трее добавить не удалось: процесс работает с низким "
+    L"уровнем целостности (UIPI запрещает обращение к Explorer).\n\n"
+    L"Запустите VolumeTray от имени администратора (или включите "
+    L"«Запускать при старте Windows» — там используется обёртка с "
+    L"запросом повышения).";
+
+static const WCHAR kEnFullscreen[] = L"Work in fullscreen mode";
+static const WCHAR kEnMiddleMute[] = L"Middle-click on taskbar — Mute";
+static const WCHAR kEnSpeed[]      = L"Speed";
+static const WCHAR kEnReverse[]    = L"Reverse wheel";
+static const WCHAR kEnSwallow[]    = L"Swallow wheel (don't pass to system)";
+static const WCHAR kEnAutostart[]  = L"Start with Windows";
+static const WCHAR kEnExit[]       = L"Exit";
+static const WCHAR kEnUpdate[]     = L"Update available: %s";
+static const WCHAR kEnAlready[]    = L"VolumeTray is already running (see the tray icon).";
+static const WCHAR kEnTrayFail[] =
+    L"Could not add the tray icon: the process runs at a low integrity "
+    L"level (UIPI blocks access to Explorer).\n\n"
+    L"Run VolumeTray as administrator (or enable \"Start with Windows\" — "
+    L"it uses a wrapper that requests elevation).";
+
+static const UiStrings kRu = {
+    kRuFullscreen, kRuMiddleMute, kRuSpeed, kRuReverse, kRuSwallow,
+    kRuAutostart, kRuExit, kRuUpdate, kRuAlready, kRuTrayFail,
+};
+static const UiStrings kEn = {
+    kEnFullscreen, kEnMiddleMute, kEnSpeed, kEnReverse, kEnSwallow,
+    kEnAutostart, kEnExit, kEnUpdate, kEnAlready, kEnTrayFail,
+};
+
+static void DetectLanguage(void)
+{
+    // Язык интерфейса = язык Windows для текущего пользователя; fallback —
+    // системный язык, затем английский.
+    LANGID lang = GetUserDefaultUILanguage();
+    if (!lang) lang = GetSystemDefaultUILanguage();
+    g_lang = (PRIMARYLANGID(lang) == LANG_RUSSIAN) ? LANG_RU : LANG_EN;
+}
+
+static const UiStrings* S(void)
+{
+    return (g_lang == LANG_RU) ? &kRu : &kEn;
 }
 
 // ------------------------------------------------------------- elevation -----
@@ -305,17 +414,25 @@ static int SendVolumeKey(WORD vk)
 // Копия события для передачи из hook в message loop.
 typedef struct { int event; POINT pt; int delta; int handled; } EventRec;
 
-// Решение «это событие обработает громкость» — нужно и в hook, чтобы знать,
-// гасить ли событие. Разрешены только read-only проверки, которые не шлют
-// сообщения другим процессам (WindowFromPoint/GetClassName не sendMessage):
-// hook обязан вернуться за единицы мс, иначе его снимает LowLevelHooksTimeout.
-static int VolumeWillHandle(POINT p, int event)
+// Решение «это событие обработает громкость» (для колеса) — нужно и в hook,
+// чтобы знать, гасить ли событие. Разрешены только read-only проверки,
+// которые не шлют сообщения другим процессам (WindowFromPoint/GetClassName
+// не sendMessage): hook обязан вернуться за единицы мс, иначе его снимает
+// LowLevelHooksTimeout.
+static int VolumeWillHandle(POINT p)
 {
-    if (event == WM_MBUTTONUP) return (g_middleMute && IsEmptyTaskbarAt(p)) ? 1 : 0;
     if (!PointOnTaskbar(p)) return 0;
     if (g_fullscreen) return 1;                       // крутим и под полноэкранным
     return IsFullscreenForeground() ? 0 : 1;
 }
+
+// Средняя кнопка: пара DOWN/UP обязана гаситься СИММЕТРИЧНО. В v1.0.0 гасился
+// только UP, а DOWN проходил в shell — explorer получал «кнопка нажата» без
+// «кнопка отпущена» и залипал в этом состоянии: при средней кнопке на иконках
+// таскбара ввод зависал (мышь и клавиатура через shell). Поэтому решение
+// принимается один раз при нажатии и переиспользуется при отпускании.
+static int g_midHandled = 0;   // громкость обработает нажатие (mute)
+static int g_midSwallow = 0;   // гасить всю пару (Down+Up)
 
 // Hook должен возвращаться за единицы миллисекунд: пока hook не вернулся,
 // shell (XAML-таскбар) не может обработать (dispatch) событие — при
@@ -324,18 +441,43 @@ static int VolumeWillHandle(POINT p, int event)
 // PostMessage-ит его; вся логика — в WndProc (WM_TRAYWORK).
 static LRESULT CALLBACK MouseHook(int code, WPARAM wp, LPARAM lp)
 {
-    if (code >= 0 && g_hWnd && (wp == WM_MOUSEWHEEL || wp == WM_MOUSEHWHEEL || wp == WM_MBUTTONUP)) {
-        MSLLHOOKSTRUCT* ms = (MSLLHOOKSTRUCT*)lp;
+    if (code < 0 || !g_hWnd)
+        return CallNextHookEx(g_hHook, code, wp, lp);
+
+    MSLLHOOKSTRUCT* ms = (MSLLHOOKSTRUCT*)lp;
+
+    if (wp == WM_MBUTTONDOWN || wp == WM_MBUTTONDBLCLK) {
+        // Нажатие: здесь принимается решение для всей пары кнопок.
+        g_midHandled = (g_middleMute && IsEmptyTaskbarAt(ms->pt)) ? 1 : 0;
+        g_midSwallow = (g_midHandled && g_swallow) ? 1 : 0;
+        if (g_midSwallow) return 1;   // UP будет погашен тем же решением
+    } else if (wp == WM_MBUTTONUP) {
+        // Отпускание: используем решение с нажатия — пара остаётся симметричной.
+        int handled = g_midHandled;
+        int swallow = g_midSwallow;
+        g_midHandled = 0;
+        g_midSwallow = 0;
+        EventRec* rec = (EventRec*)malloc(sizeof(EventRec));
+        if (rec) {
+            rec->event = (int)wp;
+            rec->pt = ms->pt;
+            rec->delta = 0;
+            rec->handled = handled;
+            if (!PostMessageW(g_hWnd, WM_TRAYWORK, 0, (LPARAM)rec)) free(rec);
+        }
+        if (swallow) return 1;
+    } else if (wp == WM_MOUSEWHEEL || wp == WM_MOUSEHWHEEL) {
         EventRec* rec = (EventRec*)malloc(sizeof(EventRec));
         if (rec) {
             rec->event = (int)wp;
             rec->pt = ms->pt;
             rec->delta = (int)(short)HIWORD(ms->mouseData); // signed delta
-            rec->handled = VolumeWillHandle(ms->pt, (int)wp) ? 1 : 0;
+            rec->handled = VolumeWillHandle(ms->pt) ? 1 : 0;
             if (rec->handled && g_swallow) {
                 // Событие гасим: ниже hook-а оно не пройдёт, приложение не
                 // получит прокрутку (YouTube в полноэкранном перестанет
                 // скроллить/показывать плитки, когда колесо над таскбаром).
+                // Колесо — событие без пары down/up, гасить его безопасно.
                 if (!PostMessageW(g_hWnd, WM_TRAYWORK, 0, (LPARAM)rec)) free(rec);
                 return 1;
             }
@@ -417,13 +559,171 @@ static void InstallHook(void)
     if (g_hWnd) SetTimer(g_hWnd, IDT_HOOKRETRY, HOOK_RETRY_MS, NULL);
 }
 
+// ------------------------------------------------------------- обновления ---
+
+// Фоновая проверка релизов на GitHub: один раз через минуту после запуска и
+// далее раз в неделю. Запрашивается releases/latest, tag_name сравнивается
+// с APP_VERSION; если релиз новее, g_update заполняется (WM_UPDATEINFO) и в
+// меню появляется пункт «Доступно обновление» (открывает страницу релиза).
+
+#define UPDATE_INITIAL_CHECK_MS (60u * 1000u)
+#define UPDATE_PERIOD_MS        (7u * 24u * 3600u * 1000u)   // раз в неделю
+
+typedef struct {
+    WCHAR tag[48];    // тег последнего релиза, напр. L"v1.2.0"
+    WCHAR url[600];   // html_url страницы релиза
+} UpdateInfo;
+
+static UpdateInfo* g_update = NULL;   // заполняется в WndProc, читается в ShowMenu
+
+// Разбирает "X.Y.Z" (допустим префикс 'v'). Возвращает 0 при неудаче.
+static int ParseVersion(const char* s, int* maj, int* min, int* patch)
+{
+    if (!s || !maj || !min || !patch) return 0;
+    if (*s == 'v' || *s == 'V') s++;
+    int a = 0, b = 0, c = 0;
+    int parts = sscanf(s, "%d.%d.%d", &a, &b, &c);
+    if (parts < 1) return 0;
+    *maj = a;
+    *min = (parts >= 2) ? b : 0;
+    *patch = (parts >= 3) ? c : 0;
+    return 1;
+}
+
+// >0 если a новее b, 0 если равны, <0 если a старее.
+static int CompareVersions(const char* a, const char* b)
+{
+    int amaj, amin, apatch, bmaj, bmin, bpatch;
+    if (!ParseVersion(a, &amaj, &amin, &apatch)) return 0;
+    if (!ParseVersion(b, &bmaj, &bmin, &bpatch)) return 0;
+    if (amaj != bmaj) return amaj - bmaj;
+    if (amin != bmin) return amin - bmin;
+    return apatch - bpatch;
+}
+
+// Запрос releases/latest через WinINet (read-only GET) и разбор tag_name /
+// html_url. В JSON releases/latest оба поля лежат в первых сотнях байт,
+// поэтому хватает одного буфера на 8 КБ. Ошибки сети/парсинга тихие:
+// при Debug=1 пишутся в лог, пункт меню просто не появляется.
+static void DoUpdateCheck(void)
+{
+    HINTERNET hInet = InternetOpenW(L"VolumeTray/" APP_VERSION_W,
+                                    INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+    if (!hInet) {
+        if (g_debug) LogLine("update check: InternetOpen failed");
+        return;
+    }
+    DWORD tmo = 15000;   // без явных таймаутов поток мог бы висеть долго
+    InternetSetOptionW(hInet, INTERNET_OPTION_CONNECT_TIMEOUT, &tmo, sizeof(tmo));
+    InternetSetOptionW(hInet, INTERNET_OPTION_SEND_TIMEOUT, &tmo, sizeof(tmo));
+    InternetSetOptionW(hInet, INTERNET_OPTION_RECEIVE_TIMEOUT, &tmo, sizeof(tmo));
+
+    HINTERNET hUrl = InternetOpenUrlW(hInet,
+        L"https://api.github.com/repos/demoonk/VolumeTray/releases/latest",
+        L"Accept: application/vnd.github+json\r\n", 0,
+        INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0);
+    if (!hUrl) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "update check: open failed err=%lu", GetLastError());
+        if (g_debug) LogLine(buf);
+        InternetCloseHandle(hInet);
+        return;
+    }
+
+    char json[8192];
+    DWORD total = 0, read = 0;
+    while (total < sizeof(json) - 1 &&
+           InternetReadFile(hUrl, json + total,
+                            (DWORD)(sizeof(json) - 1 - total), &read) && read > 0)
+        total += read;
+    json[total] = 0;
+    InternetCloseHandle(hUrl);
+    InternetCloseHandle(hInet);
+
+    const char* tn = strstr(json, "\"tag_name\":\"");
+    const char* hu = strstr(json, "\"html_url\":\"");
+    if (!tn || !hu) {
+        if (g_debug) LogLine("update check: unexpected response");
+        return;
+    }
+
+    // Тег релиза: "tag_name":"v1.2.0".
+    tn += 12;
+    const char* tend = strchr(tn, '"');
+    DWORD tagLen = tend ? (DWORD)(tend - tn) : 0;
+    if (tagLen == 0 || tagLen >= 48) {
+        if (g_debug) LogLine("update check: bad tag_name");
+        return;
+    }
+    char tag[48];
+    memcpy(tag, tn, tagLen);
+    tag[tagLen] = 0;
+
+    if (CompareVersions(tag, APP_VERSION_A) <= 0) {
+        // Релиза новее нет — пункт меню не добавляем.
+        char buf[96];
+        snprintf(buf, sizeof(buf), "update check: latest %s not newer than %s",
+                 tag, APP_VERSION_A);
+        if (g_debug) LogLine(buf);
+        return;
+    }
+
+    // Ссылка на релиз: первое "html_url" в JSON — это URL самого релиза.
+    hu += 12;
+    const char* hend = strchr(hu, '"');
+    DWORD urlLen = hend ? (DWORD)(hend - hu) : 0;
+    if (urlLen == 0 || urlLen >= 600) {
+        if (g_debug) LogLine("update check: bad html_url");
+        return;
+    }
+    char url[600];
+    memcpy(url, hu, urlLen);
+    url[urlLen] = 0;
+
+    UpdateInfo* ui = (UpdateInfo*)malloc(sizeof(UpdateInfo));
+    if (!ui) return;
+    ZeroMemory(ui, sizeof(*ui));
+    MultiByteToWideChar(CP_UTF8, 0, tag, -1, ui->tag,
+                        (int)((sizeof(ui->tag) - 1) / sizeof(WCHAR)));
+    MultiByteToWideChar(CP_UTF8, 0, url, -1, ui->url,
+                        (int)((sizeof(ui->url) - 1) / sizeof(WCHAR)));
+    if (!PostMessageW(g_hWnd, WM_UPDATEINFO, 0, (LPARAM)ui)) free(ui);
+    if (g_debug) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "update check: new release %s", tag);
+        LogLine(buf);
+    }
+}
+
+// Поток проверки: первый вопрос через минуту после запуска, далее — раз
+// в неделю. Поток живёт до выхода процесса (ExitProcess его снимает).
+static DWORD WINAPI UpdateCheckThread(LPVOID)
+{
+    for (;;) {
+        Sleep(UPDATE_INITIAL_CHECK_MS);
+        DoUpdateCheck();
+        Sleep(UPDATE_PERIOD_MS);
+    }
+}
+
 // ------------------------------------------------------------------ меню ----
 
 static void ShowMenu()
 {
+    const UiStrings* s = S();
     HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING, IDM_FULL, L"Работать в полноэкранном режиме");
-    AppendMenuW(m, MF_STRING, IDM_MUTE, L"Средняя кнопка на таскбаре \x2014 Mute");
+
+    // Пункт обновления появляется только когда на GitHub релиз новее нашей
+    // версии (g_update заполняется из фонового потока, WM_UPDATEINFO).
+    if (g_update) {
+        WCHAR label[96];
+        wsprintfW(label, s->menuUpdate, g_update->tag);
+        AppendMenuW(m, MF_STRING, IDM_UPDATE, label);
+        AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    }
+
+    AppendMenuW(m, MF_STRING, IDM_FULL, s->menuFullscreen);
+    AppendMenuW(m, MF_STRING, IDM_MUTE, s->menuMiddleMute);
 
     // Скорость: число нажатий на одно движение колеса. Подменю от -6 до +6.
     HMENU sm = CreatePopupMenu();
@@ -434,19 +734,19 @@ static void ShowMenu()
         else lstrcpyW(label, L"0");
         AppendMenuW(sm, MF_STRING, IDM_SPEED_BASE + v + 6, label);
     }
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)sm, L"\x0421\x043a\x043e\x0440\x043e\x0441\x0442\x044c");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)sm, s->menuSpeed);
 
     // Реверс колеса: галочка. Меняет направление громкости, скорость не трогает.
-    AppendMenuW(m, MF_STRING, IDM_REVERSE, L"\x0420\x0435\x0432\x0435\x0440\x0441 \x043a\x043e\x043b\x0435\x0441\x0430");
+    AppendMenuW(m, MF_STRING, IDM_REVERSE, s->menuReverse);
 
     // Гасить колесо: галочка. Если событие обработала громкость, оно не уходит
     // дальше по цепочке hook-ов (приложение под курсором его не увидит).
-    AppendMenuW(m, MF_STRING, IDM_SWALLOW, L"\x0413\x0430\x0441\x0438\x0442\x044c \x043a\x043e\x043b\x0435\x0441\x043e (\x043d\x0435 \x043f\x0435\x0440\x0435\x0434\x0430\x0432\x0430\x0442\x044c \x0441\x0438\x0441\x0442\x0435\x043c\x0435)");
+    AppendMenuW(m, MF_STRING, IDM_SWALLOW, s->menuSwallow);
 
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m, MF_STRING, IDM_LOGIN, L"Запускать при старте Windows");
+    AppendMenuW(m, MF_STRING, IDM_LOGIN, s->menuAutostart);
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m, MF_STRING, IDM_EXIT, L"Выход");
+    AppendMenuW(m, MF_STRING, IDM_EXIT, s->menuExit);
 
     CheckMenuItem(m, IDM_FULL, g_fullscreen ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuItem(m, IDM_MUTE, g_middleMute ? MF_CHECKED : MF_UNCHECKED);
@@ -472,6 +772,10 @@ static void ShowMenu()
     }
     else if (cmd == IDM_REVERSE) { g_reverse ^= 1; SaveSetting(L"Reverse", g_reverse); }
     else if (cmd == IDM_SWALLOW) { g_swallow ^= 1; SaveSetting(L"Swallow", g_swallow); }
+    else if (cmd == IDM_UPDATE) {
+        if (g_update && g_update->url[0])
+            ShellExecuteW(NULL, L"open", g_update->url, NULL, NULL, SW_SHOWNORMAL);
+    }
     else if (cmd == IDM_LOGIN) {
         SetLoginInRegistry(GetLoginFromRegistry() ? 0 : 1);
     }
@@ -504,13 +808,8 @@ static int AddTrayIcon(void)
             // Ошибка 5 = ACCESS_DENIED. Это единственная причина, по которой
             // приложение "работает только от админа" — сам код привилегий не требует.
             if (err == ERROR_ACCESS_DENIED) {
-                MessageBoxW(NULL,
-                    L"Иконку в трее добавить не удалось: процесс работает с низким "
-                    L"уровнем целостности (UIPI запрещает обращение к Explorer).\n\n"
-                    L"Запустите VolumeTray от имени администратора (или включите "
-                    L"«Запускать при старте Windows» — там используется обёртка с "
-                    L"запросом повышения).",
-                    L"VolumeTray", MB_OK | MB_ICONWARNING);
+                MessageBoxW(NULL, S()->msgTrayIconFail,
+                            L"VolumeTray", MB_OK | MB_ICONWARNING);
             }
             return 0;
         }
@@ -579,12 +878,24 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         free(rec);
         return 0;
     }
+    case WM_UPDATEINFO: {
+        // Результат фоновой проверки обновлений (из потока UpdateCheckThread).
+        UpdateInfo* ui = (UpdateInfo*)lp;
+        if (!ui) return 0;
+        if (g_update) free(g_update);
+        g_update = ui;
+        return 0;
+    }
     case WM_COMMAND:
         switch (LOWORD(wp)) {
         case IDM_FULL:  g_fullscreen ^= 1; SaveSetting(L"Fullscreen", g_fullscreen); break;
         case IDM_MUTE:  g_middleMute ^= 1; SaveSetting(L"MiddleMute", g_middleMute); break;
         case IDM_REVERSE: g_reverse ^= 1; SaveSetting(L"Reverse", g_reverse); break;
         case IDM_SWALLOW: g_swallow ^= 1; SaveSetting(L"Swallow", g_swallow); break;
+        case IDM_UPDATE:
+            if (g_update && g_update->url[0])
+                ShellExecuteW(NULL, L"open", g_update->url, NULL, NULL, SW_SHOWNORMAL);
+            break;
         case IDM_LOGIN: SetLoginInRegistry(GetLoginFromRegistry() ? 0 : 1); break;
         case IDM_EXIT:  PostMessageW(hWnd, WM_CLOSE, 0, 0); break;
         }
@@ -691,6 +1002,7 @@ static void LoadIconAndTray(void)
 int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
 {
     g_hInst = hInst;
+    DetectLanguage();   // язык меню/сообщений — до любых MessageBox
     // DPI awareness задаётся manifest-ом (PerMonitorV2). SetProcessDPIAware()
     // здесь не нужен: он делает процесс System-DPI-aware, и координаты hook
     // (физические пиксели) снова расходятся с виртуализированными.
@@ -704,7 +1016,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(hMutex);
         // Второй экземпляр: не молча выходим, а сообщаем, что уже запущено.
-        MessageBoxW(NULL, L"VolumeTray уже запущен (иконка в трее).",
+        MessageBoxW(NULL, S()->msgAlreadyRunning,
                     L"VolumeTray", MB_OK | MB_ICONINFORMATION);
         return 0;
     }
@@ -778,6 +1090,10 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     LoadIconAndTray();
 
     InstallHook();
+
+    // Проверка обновлений: отдельный поток, первый вопрос через минуту после
+    // запуска, далее раз в неделю. Message loop не блокирует.
+    CreateThread(NULL, 0, UpdateCheckThread, NULL, 0, NULL);
 
     // MSG loop (нужен и для WH_MOUSE_LL, и для меню)
     MSG msg;

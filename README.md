@@ -1,20 +1,23 @@
 # VolumeTray
 
+[English](README.en.md) | **Русский**
+
 Небольшая утилита для Windows (только консольного окна нет — скрытое окно + иконка в трее).
 
 ## Что делает
 
 - **Прокрутка колеса мыши над панелью задач** — меняет громкость текущего устройства вывода по умолчанию (Bluetooth / USB Audio / HDMI монитора). Работает и на вторичных панелях задач (`Shell_SecondaryTrayWnd`); панель определяется по классу окна либо по полосе между рабочей областью и краем монитора.
-- **Средняя кнопка мыши над пустым местом панели задач** — mute (только если курсор именно на панели, а не на кнопке/трей-области).
+- **Средняя кнопка мыши над панелью задач** — mute. Отличить иконку от пустого места на уровне окон нельзя: кнопки таскбара Win10/Win11 нарисованы внутри окон shell (`WindowFromPoint` возвращает `Shell_TrayWnd`/XAML-island-классы, а не отдельных окон-кнопок), поэтому middle-click на иконке тоже даёт mute. Пара `WM_MBUTTONDOWN`/`WM_MBUTTONUP` гасится **симметрично**: решение принимается при нажатии и переиспользуется при отпускании, поэтому shell не залипает в состоянии «кнопка нажата» (в v1.0.0 гасился только UP — при средней кнопке на иконках таскбара зависал ввод мыши и клавиатуры через shell).
 - **Под полноэкранным приложением** — работает, если включён полноэкранный режим (по умолчанию включён). Окна shell (`Progman`, `WorkerW`, `Shell_TrayWnd`, `CoreWindow` и т.п.) и maximized-окна (`IsZoomed`) полноэкранными не считаются.
 - Громкость меняется через `SendInput` системными клавишами `VK_VOLUME_UP` / `VK_VOLUME_DOWN` / `VK_VOLUME_MUTE`, поэтому Windows сама показывает свой OSD-индикатор и применяет изменение к устройству, выбранному в системе по умолчанию. Какого-либо собственного миксера или API громкости в коде нет.
 - Ловится и горизонтальное колесо (`MS_HWHEEL`): направление зависит от знака `mouseData`.
-- Если событие обработала громкость, оно **гасится** (hook возвращает `1`, `CallNextHookEx` не вызывается) — приложение под курсором его не получает. Без этого YouTube в полноэкранном при прокрутке над таскбаром ещё и скролит страницу и выкидывает ряд плиток. Выключается галочкой «Гасить колесо» (`Swallow`).
+- Если событие обработала громкость, оно **гасится** (hook возвращает `1`, `CallNextHookEx` не вызывается) — приложение под курсором его не получает. Без этого YouTube в полноэкранном при прокрутке над таскбаром ещё и скролит страницу и выкидывает ряд плиток. Выключается галочкой «Гасить колесо» (`Swallow`). Колесо — событие без пары down/up, его гасить безопасно; средняя кнопка гасится парой целиком (см. выше).
 
 ## Трей-меню
 
 Открывается по правой кнопке, контекстному меню или левой кнопке на иконке:
 
+- **Доступно обновление: vX.Y.Z** — появляется вверху меню только когда на GitHub вышел релиз новее текущей версии; клик открывает страницу релиза (см. «Обновления через GitHub»).
 - **Работать в полноэкранном режиме** — переключает `Fullscreen`.
 - **Средняя кнопка на таскбаре — Mute** — переключает `MiddleMute`.
 - **Скорость** — подменю `-6 … +6`, переключает `Speed` (галочка на текущем значении).
@@ -24,6 +27,8 @@
 - **Выход** — убирает иконку и завершает процесс.
 
 Пункты меню показывают текущее состояние галочками. После пересоздания панели задач (`TaskbarCreated`) иконка добавляется заново.
+
+Язык меню и сообщений определяется по языку Windows (см. «Локализация»).
 
 ## Настройки
 
@@ -41,9 +46,32 @@ Debug=1
 
 Значения читаются при старте и сохраняются при переключении в меню. Значение по умолчанию для `Fullscreen`, `MiddleMute` и `Swallow` — `1`, для `Speed` и `Reverse` — `0`. `Debug=1` — писать каждое событие мыши в `%APPDATA%\VolumeTray.log` (точка, прошла ли проверка таскбара, результат `SendInput`, гасится ли событие), по умолчанию `0`.
 
-`Speed` — число нажатий клавиши на одно движение колеса, от `-6` до `+6`. `0` — это **один шаг** (значения 0 быть «ничего не отправлять» не может, поэтому `n == 0 → n = 1`); знак `Speed` инвертирует направление. `Reverse=1` — галочка «Реверс колеса» в меню, меняет направление независимо от знака `Speed`; два знака складываются через XOR (`WM_TRAYWORK`, [main.cpp:526](main.cpp#L526>)).
+`Speed` — число нажатий клавиши на одно движение колеса, от `-6` до `+6`. `0` — это **один шаг** (значения 0 быть «ничего не отправлять» не может, поэтому `n == 0 → n = 1`); знак `Speed` инвертирует направление. `Reverse=1` — галочка «Реверс колеса» в меню, меняет направление независимо от знака `Speed`; два знака складываются через XOR (`WM_TRAYWORK`, [main.cpp:860](main.cpp#L860)).
 
 `Swallow=1`: решение о том, гасить ли событие, принимается **в hook** (там только read-only проверки — `MonitorFromPoint`/`GetMonitorInfo`/`WindowFromPoint`/`GetClassName`/`GetForegroundWindow`, никаких сообщений другим процессам), а отправка клавиш остаётся в message loop. Компромисс: событие гасится до отправки, поэтому если `SendInput` откажет (UIPI, Low IL), прокрутка до приложения уже не дойдёт — при сомнении снимите галочку.
+
+## Локализация
+
+Язык интерфейса определяется по языку Windows для текущего пользователя
+(`GetUserDefaultUILanguage`, fallback — `GetSystemDefaultUILanguage`): основной
+язык русский (`LANG_RUSSIAN`) → русские строки, иначе английские. Отдельной
+настройки языка нет — интерфейс всегда следует за системой. Все строки меню и
+сообщений хранятся парами ru/en в `main.cpp` (`UiStrings`, `kRu`/`kEn`).
+
+## Обновления через GitHub
+
+Отдельный поток проверяет [releases/latest](https://docs.github.com/rest/releases/releases#get-the-latest-release)
+репозитория (`api.github.com/repos/demoonk/VolumeTray/releases/latest`) через
+WinINet: первый запрос — через минуту после запуска, далее — **раз в неделю**.
+`tag_name` релиза сравнивается с `APP_VERSION` в [main.cpp](main.cpp) (численно,
+по `X.Y.Z`, допустим префикс `v`); если релиз новее — в трей-меню появляется
+пункт «Доступно обновление: vX.Y.Z», который открывает страницу релиза.
+
+- Ошибки сети/парсинга тихие: при `Debug=1` пишутся в лог (`update check: ...`),
+  пункт меню просто не появляется.
+- Запрос — read-only GET с таймаутами 15 с и User-Agent `VolumeTray/<версия>`.
+- При выпуске релиза `APP_VERSION`/`APP_VERSION_W` в main.cpp должны совпадать
+  с тегом (`v<версия>`), иначе проверка будет сравнивать релиз с самим собой.
 
 ## Видимость иконки в трее (Windows 11)
 
@@ -89,10 +117,12 @@ w64devkit. Иконка берётся из ресурса: `app.rc` → `101 IC
 
 ```bat
 windres app.rc -O coff -o app.res
-g++ -O2 -s -mwindows -municode -DUNICODE -D_UNICODE main.cpp app.res -o VolumeTray.exe -lshell32 -luser32 -lgdi32 -ladvapi32
+g++ -O2 -s -mwindows -municode -DUNICODE -D_UNICODE -Wall -finput-charset=UTF-8 main.cpp app.res -o VolumeTray.exe -lshell32 -luser32 -lgdi32 -ladvapi32 -lwininet
 ```
 
-`-mwindows` нужен, чтобы не было консоли; `-municode` и `-DUNICODE -D_UNICODE` обязательны для MinGW (`wWinMain` и `MAKEINTRESOURCE`); `shell32` — для `Shell_NotifyIconW`. Готовый скрипт — [build.bat](build.bat>) (нужен w64devkit или MinGW-w64 на PATH; собирает в `build\VolumeTray.exe`).
+`-mwindows` нужен, чтобы не было консоли; `-municode` и `-DUNICODE -D_UNICODE` обязательны для MinGW (`wWinMain` и `MAKEINTRESOURCE`); `shell32` — для `Shell_NotifyIconW`; `wininet` — для проверки обновлений. `-finput-charset=UTF-8` — исходники в UTF-8 без BOM; флаг делает широкие `L""`-литералы (меню, сообщения) одинаковыми на любом тулчейне и локали, а не только на MinGW по умолчанию. В main.cpp явно заданы `_WIN32_WINNT`/`WINVER = 0x0A00`: в некоторых сборках MinGW (напр. winlibs UCRT) значения по умолчанию ниже, и `SetProcessDpiAwarenessContext`/`GetCurrentProcessToken` не объявляются. Готовый скрипт — [build.bat](build.bat) (нужен w64devkit или MinGW-w64 на PATH; собирает в `build\VolumeTray.exe`).
+
+**Замечание про GCC 15/16 (WinLibs).** Эти сборки mingw-w64 через токен `if-exists(default-manifest.o)` в спецификации `*endfile` безусловно подхватывают `default-manifest.o` (манифест `longPathAware`/`asInvoker`). Вместе с нашим манифестом из `app.res` получается **два** ресурса типа 24 (RT_MANIFEST) с ID 1 и предупреждение линкера `.rsrc merge failure: multiple non-default manifests` — при этом GNU ld всё равно завершается с кодом 0, и в exe попадают оба манифеста. [build.bat](build.bat) поэтому генерирует локальный specs-файл из `g++ -dumpspecs`, удаляет из него токен `default-manifest.o` и передаёт его через `-specs=`; на старых MinGW/w64devkit замена no-op. Подробно: [psxrecomp#811](https://github.com/RetroPortingToolKit/psxrecomp/issues/811), [AnyPS5#22466](https://github.com/boykopovar/AnyPS5/pull/22466).
 
 ## Одиночный экземпляр
 
@@ -103,6 +133,7 @@ g++ -O2 -s -mwindows -municode -DUNICODE -D_UNICODE main.cpp app.res -o VolumeTr
 | Решение в коде | Источник (Learn) |
 | --- | --- |
 | Если hook возвращает ненулевое значение и **не** вызывает `CallNextHookEx`, событие не передаётся дальше по цепочке — этим гасится прокрутка, когда её обработала громкость (`Swallow=1`, решение принимается в `VolumeWillHandle`) | [LowLevelMouseProc → Return value](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelmouseproc) |
+| Пара `WM_MBUTTONDOWN`/`WM_MBUTTONUP` гасится симметрично: решение принимается при нажатии (DOWN/DBLCLK) и переиспользуется при отпускании (UP); «осиротевший» UP не гасится; колесо (событие без пары) гасится как раньше | [LowLevelMouseProc → Return value](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelmouseproc) |
 | `hMod = NULL` для `WH_MOUSE_LL`, hook живёт в потоке установщика, нужен message loop, снятие через `UnhookWindowsHookEx` | [SetWindowsHookExW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowshookexw) |
 | Hook обязан возвращаться за единицы мс; при превышении `LowLevelHooksTimeout` (`HKCU\Control Panel\Desktop`, максимум 1000 мс с 1709) hook **тихо снимается без вызова** — отсюда watchdog `WM_TIMER` + переустановка | [LowLevelMouseProc](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelmouseproc), [Hooks Overview](https://learn.microsoft.com/en-us/windows/win32/winmsg/about-hooks) |
 | `pt` — пер-мониторные экранные координаты; `mouseData` (старшее слово) = delta колеса, `WHEEL_DELTA` = 120, знак — направление; `LLMHF_INJECTED` / `LLMHF_LOWER_IL_INJECTED` | [MSLLHOOKSTRUCT](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-msllhookstruct), [WM_MOUSEWHEEL](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-mousewheel) (горизонтальное колесо — `MS_HWHEEL`, тот же delta) |
@@ -130,5 +161,4 @@ g++ -O2 -s -mwindows -municode -DUNICODE -D_UNICODE main.cpp app.res -o VolumeTr
 
 ## Ограничение среды проверки
 
-В этой песочнице инъекция через `SendInput` не доходит до цепочки hook-ов (`events=0 injected=0` в self-injection пробах), а COM аудио недоступно (`CoCreateInstance → 0x80040154`), поэтому измерить фактическое изменение громкости здесь нельзя. additionally процессы, запущенные из harness, имеют Low IL (`S-1-16-4096`) против Medium IL Explorer (`S-1-16-8192`) — отсюда `NIM_ADD err=5`. Проверить работу нужно в обычном интерактивном сеансе: запустить `VolumeTray.exe`, прокрутить колесо над панелью задач и нажать среднюю кнопку над пустым местом, затем посмотреть строки `event=... passed=... sent=...` в логе при `Debug=1`.
-
+В этой песочнице инъекция через `SendInput` не доходит до цепочки hook-ов (`events=0 injected=0` в self-injection пробах), а COM аудио недоступно (`CoCreateInstance → 0x80040154`), поэтому измерить фактическое изменение громкости здесь нельзя. Кроме того, процессы, запущенные из harness, имеют Low IL (`S-1-16-4096`) против Medium IL Explorer (`S-1-16-8192`) — отсюда `NIM_ADD err=5`. Проверить работу нужно в обычном интерактивном сеансе: запустить `VolumeTray.exe`, прокрутить колесо над панелью задач и нажать среднюю кнопку над панелью, затем посмотреть строки `event=... passed=... sent=...` в логе при `Debug=1`.
