@@ -44,12 +44,13 @@
 #define APP_NAME       L"VolumeTray"
 // Текущая версия. Должна совпадать с тегом последнего релиза GitHub
 // (v<версия>) — проверка обновлений сравнивает её с tag_name releases/latest.
-#define APP_VERSION_A  "1.1.0"
-#define APP_VERSION_W  L"1.1.0"
+#define APP_VERSION_A  "1.1.1"
+#define APP_VERSION_W  L"1.1.1"
 #define TRAY_UID       1u
 #define WM_TRAYICON    (WM_APP + 1)
 #define WM_TRAYWORK    (WM_APP + 2)   // событие мыши из hook -> обработка в WndProc
 #define WM_UPDATEINFO  (WM_APP + 3)   // результат проверки обновления из фонового потока
+#define WM_THEMECHANGE (WM_APP + 4)   // смена системной темы (тёмная/светлая)
 #ifndef WM_MOUSEHWHEEL
 #define WM_MOUSEHWHEEL 0x020E         // горизонтальное колесо (MS_HWHEEL)
 #endif
@@ -106,6 +107,10 @@ static int g_speed = 0;        // Скорость: число нажатий н
 static int g_reverse = 0;      // Реверс колеса: галочка, меняет направление громкости
 static int g_swallow = 1;      // Гасить колесо/middle, если его обработала громкость
 
+// Меню открыто: вспомогательный поток поднимает окна меню (#32768) поверх
+// topmost-окон Win11 (flyout «^» / таскбар). См. MenuLiftThreadProc.
+static volatile LONG g_menuLiftActive = 0;
+
 // Локализация: язык меню и сообщений по языку Windows (см. DetectLanguage).
 enum { LANG_RU = 0, LANG_EN = 1 };
 static int g_lang = LANG_EN;
@@ -114,6 +119,8 @@ static void LogLine(const char* line);
 static int AddTrayIcon(void);
 static void LoadIconAndTray(void);
 static void DetectLanguage(void);
+static void ApplyAppThemeMode(void);
+static DWORD WINAPI MenuLiftThreadProc(LPVOID param);
 
 static const WCHAR* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
@@ -758,8 +765,18 @@ static void ShowMenu()
     POINT p;
     GetCursorPos(&p);
     SetForegroundWindow(g_hWnd); // чтобы меню закрывалось по клику вне
+    // Win11-flyout (панель с «^») и таскбар — topmost-окна и рисуют себя
+    // поверх обычного меню, закрывая пункт «Выход». Окно меню (#32768)
+    // создаётся внутри TrackPopupMenuEx и не является owned-popup владельца,
+    // поэтому topmost владельца на него не влияет. Пока меню открыто,
+    // вспомогательный поток поднимает окно меню в topmost-полосу
+    // (MenuLiftThreadProc) — меню оказывается поверх flyout/таскбара.
+    InterlockedExchange(&g_menuLiftActive, 1);
+    HANDLE hLift = CreateThread(NULL, 0, MenuLiftThreadProc, NULL, 0, NULL);
     int cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
                                p.x, p.y, g_hWnd, NULL);
+    InterlockedExchange(&g_menuLiftActive, 0);
+    if (hLift) { WaitForSingleObject(hLift, 200); CloseHandle(hLift); }
     PostMessageW(g_hWnd, WM_NULL, 0, 0); // сброс «захвата» после меню
     // После закрытия меню возвращаем фокус области уведомлений:
     // https://learn.microsoft.com/en-us/windows/win32/shell/taskbar
@@ -782,6 +799,119 @@ static void ShowMenu()
     else if (cmd == IDM_EXIT) { PostMessageW(g_hWnd, WM_CLOSE, 0, 0); }
     DestroyMenu(sm);
     DestroyMenu(m);
+}
+
+// ------------------------------------------------------- тема (тёмная/светлая) ---
+
+//uxtheme.dll (недокументированные ординалы, сборки 19041+ и новее):
+//  135 SetPreferredAppMode(0=default, 1=force light, 2=force dark, 3=allow dark)
+//  136 AllowDarkModeForWindow(HWND, BOOL)
+//  133 FlushMenuThemes() — перерисовать открытые меню под новую тему
+// По умолчанию в Win11 классическое HMENU-меню рисуется светлым даже при
+// тёмной теме системы; эти вызовы включают тёмное оформление меню для процесса.
+typedef BOOL (WINAPI *tSetPreferredAppMode)(int);
+typedef BOOL (WINAPI *tAllowDarkModeForWindow)(HWND, BOOL);
+typedef void (WINAPI *tFlushMenuThemes)(void);
+static tSetPreferredAppMode    pSetPreferredAppMode    = NULL;
+static tAllowDarkModeForWindow pAllowDarkModeForWindow = NULL;
+static tFlushMenuThemes        pFlushMenuThemes        = NULL;
+
+static void LoadThemeApis(void)
+{
+    HMODULE h = LoadLibraryW(L"uxtheme.dll");
+    if (!h) return;
+    pSetPreferredAppMode    = (tSetPreferredAppMode)   GetProcAddress(h, MAKEINTRESOURCEA(135));
+    pAllowDarkModeForWindow = (tAllowDarkModeForWindow)GetProcAddress(h, MAKEINTRESOURCEA(136));
+    pFlushMenuThemes        = (tFlushMenuThemes)       GetProcAddress(h, MAKEINTRESOURCEA(133));
+}
+
+// 1 = светлая тема для приложений, 0 = тёмная
+// (HKCU\...\Themes\Personalize\AppsUseLightTheme).
+static int GetAppsLightTheme(void)
+{
+    HKEY k = NULL;
+    DWORD v = 1, cb = sizeof(v), type = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                      0, KEY_READ, &k) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(k, L"AppsUseLightTheme", NULL, &type, (BYTE*)&v, &cb) != ERROR_SUCCESS)
+            v = 1;
+        RegCloseKey(k);
+    }
+    return (int)v;
+}
+
+// Применить текущую тему системы к меню: тёмная система — тёмное меню.
+static void ApplyAppThemeMode(void)
+{
+    if (!pSetPreferredAppMode) return;
+    int dark = (GetAppsLightTheme() == 0);
+    pSetPreferredAppMode(dark ? 2 : 1);   // 2 = force dark, 1 = force light
+    if (pAllowDarkModeForWindow && g_hWnd)
+        pAllowDarkModeForWindow(g_hWnd, dark ? TRUE : FALSE);
+    if (pFlushMenuThemes) pFlushMenuThemes();
+    if (g_debug) {
+        char b[64];
+        snprintf(b, sizeof(b), "theme: %s menu applied", dark ? "dark" : "light");
+        LogLine(b);
+    }
+}
+
+// Наблюдение за сменой темы (Параметры -> Персонализация -> Цвета):
+// синхронное ожидание в отдельном потоке; при изменении — сообщение окну.
+static DWORD WINAPI ThemeWatchThread(LPVOID param)
+{
+    (void)param;
+    HKEY k = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                      0, KEY_READ, &k) != ERROR_SUCCESS)
+        return 0;
+    for (;;) {
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!ev) break;
+        if (RegNotifyChangeKeyValue(k, FALSE, REG_NOTIFY_CHANGE_LAST_SET, ev, FALSE) != ERROR_SUCCESS) {
+            CloseHandle(ev);
+            break;
+        }
+        WaitForSingleObject(ev, INFINITE);
+        CloseHandle(ev);
+        PostMessageW(g_hWnd, WM_THEMECHANGE, 0, 0);
+    }
+    RegCloseKey(k);
+    return 0;
+}
+
+// ------------------------------------------------------ Z-порядок меню (topmost) ---
+
+// Win11-flyout (панель с «^») и таскбар — topmost-окна и рисуют себя поверх
+// обычного меню, закрывая пункт «Выход». Окно меню (#32768) создаётся внутри
+// TrackPopupMenuEx и не является owned-popup владельца, поэтому topmost
+// владельца на него не влияет. Пока меню открыто, вспомогательный поток
+// поднимает окна меню процесса в topmost-полосу — меню оказывается поверх
+// flyout/таскбара. Смена Z-порядка с SWP_NOACTIVATE ввод меню не прерывает.
+static BOOL CALLBACK LiftMenuProc(HWND hwnd, LPARAM lp)
+{
+    (void)lp;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    WCHAR cls[32];
+    if (GetClassNameW(hwnd, cls, 31) == 0) return TRUE;
+    if (lstrcmpW(cls, L"#32768") != 0) return TRUE;
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    return TRUE;
+}
+
+static DWORD WINAPI MenuLiftThreadProc(LPVOID param)
+{
+    (void)param;
+    while (g_menuLiftActive) {
+        EnumWindows(LiftMenuProc, 0);
+        Sleep(10);
+    }
+    return 0;
 }
 
 // ------------------------------------------------------------- окно/трей -----
@@ -886,6 +1016,10 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         g_update = ui;
         return 0;
     }
+    case WM_THEMECHANGE:
+        // Пользователь переключил тёмную/светлую тему — переприменить к меню.
+        ApplyAppThemeMode();
+        return 0;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
         case IDM_FULL:  g_fullscreen ^= 1; SaveSetting(L"Fullscreen", g_fullscreen); break;
@@ -1086,6 +1220,11 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     g_hWnd = CreateWindowExW(0, wc.lpszClassName, APP_NAME, WS_OVERLAPPED,
                              0, 0, 0, 0, NULL, NULL, hInst, NULL);
     if (!g_hWnd) { LogLine("CreateWindowExW failed"); return 0; }
+
+    // Тема меню (тёмная/светлая) по теме системы; наблюдатель — на смену темы.
+    LoadThemeApis();
+    ApplyAppThemeMode();
+    CreateThread(NULL, 0, ThemeWatchThread, NULL, 0, NULL);
 
     LoadIconAndTray();
 

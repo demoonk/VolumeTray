@@ -30,6 +30,24 @@ Menu items show the current state with checkmarks. After the taskbar is recreate
 
 The menu and message language follows the Windows language (see "Localization").
 
+## Menu theme and Z-order
+
+The menu color follows the system theme: with the dark theme (`AppsUseLightTheme=0`
+in `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`) the menu
+is drawn dark (like system menus); with the light theme it stays light as before.
+Classic HMENU menus are drawn light by default even under a dark system theme,
+so the dark look is enabled through undocumented uxtheme.dll ordinals:
+`SetPreferredAppMode` (135), `AllowDarkModeForWindow` (136), `FlushMenuThemes`
+(133) — builds 19041 and later. Theme switches are followed live by a
+`RegNotifyChangeKeyValue` watcher thread (`WM_THEMECHANGE`).
+
+The Win11 flyout (the «^» panel) and the taskbar are topmost windows and draw
+themselves above a normal menu, hiding the "Exit" item. The menu window
+(`#32768`) is created inside `TrackPopupMenuEx` and is not an owned popup of
+the owner, so the owner's topmost state does not affect it: while the menu is
+open, a helper thread lifts the menu window into the topmost band
+(`MenuLiftThreadProc`).
+
 ## Settings
 
 An INI file next to the exe (`VolumeTray.ini`, the path is built from the exe path):
