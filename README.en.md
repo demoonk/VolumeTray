@@ -7,11 +7,11 @@ A small Windows utility (no console window — a hidden window plus a tray icon)
 ## What it does
 
 - **Mouse wheel over the taskbar** — changes the volume of the current default output device (Bluetooth / USB Audio / HDMI monitor). Works on secondary taskbars too (`Shell_SecondaryTrayWnd`); the taskbar is detected by window class or by the band between the work area and the monitor edge.
-- **Middle mouse button over the taskbar** — mute. An icon cannot be told apart from an empty spot at the window level: Win10/Win11 taskbar buttons are drawn inside shell windows (`WindowFromPoint` returns `Shell_TrayWnd`/XAML-island classes, not separate button windows), so a middle click on an icon mutes as well. The `WM_MBUTTONDOWN`/`WM_MBUTTONUP` pair is swallowed **symmetrically**: the decision is made on press and reused on release, so the shell never sticks in the "button pressed" state (v1.0.0 swallowed only the UP — with the middle button on taskbar icons, mouse and keyboard input through the shell froze).
+- **Middle mouse button over the taskbar** — mute, but only over **empty space**: over taskbar buttons (app buttons, Start, Search, tray icons) the click passes through to the button itself, exactly as in Windows itself. At the window level buttons and empty space are indistinguishable (`WindowFromPoint` returns shell classes for both), so the difference is made through **UI Automation**: over a button the chain up to the `Taskbar` root contains a `ControlType.Button` element, over empty space it does not. The `WM_MBUTTONDOWN`/`WM_MBUTTONUP` pair is **never** swallowed: symmetric pass-through cannot leave the shell stuck in the "button pressed" state (v1.0.0 swallowed only the UP — with the middle button on taskbar icons, mouse and keyboard input through the shell froze).
 - **Under a fullscreen application** — works when fullscreen mode is enabled (on by default). Shell windows (`Progman`, `WorkerW`, `Shell_TrayWnd`, `CoreWindow`, etc.) and maximized windows (`IsZoomed`) do not count as fullscreen.
 - Volume is changed via `SendInput` with the system keys `VK_VOLUME_UP` / `VK_VOLUME_DOWN` / `VK_VOLUME_MUTE`, so Windows shows its own OSD indicator and applies the change to the system default device. There is no custom mixer or volume API in the code.
 - The horizontal wheel (`MS_HWHEEL`) is caught as well: the direction depends on the sign of `mouseData`.
-- If the volume handled the event, it is **swallowed** (the hook returns `1`, `CallNextHookEx` is not called) — the application under the cursor never receives it. Without this, YouTube in fullscreen would also scroll the page and drop a row of tiles when you wheel over the taskbar. Turned off by the "Swallow wheel" checkmark (`Swallow`). The wheel is an event without a down/up pair, so swallowing it is safe; the middle button is swallowed as a whole pair (see above).
+- If the volume handled the event, it is **swallowed** (the hook returns `1`, `CallNextHookEx` is not called) — the application under the cursor never receives it. Without this, YouTube in fullscreen would also scroll the page and drop a row of tiles when you wheel over the taskbar. Turned off by the "Swallow wheel" checkmark (`Swallow`). The wheel is an event without a down/up pair, so swallowing it is safe; the middle button pair is not swallowed anymore — it passes through symmetrically (see above).
 
 ## Tray menu
 
@@ -22,7 +22,7 @@ Opens with the right button, the context-menu key, or the left button on the ico
 - **Middle-click on taskbar — Mute** — toggles `MiddleMute`.
 - **Speed** — submenu `-6 … +6`, toggles `Speed` (checkmark on the current value).
 - **Reverse wheel** — toggles `Reverse` (checkmark).
-- **Swallow wheel (don't pass to system)** — toggles `Swallow` (checkmark).
+- **Swallow wheel (don't pass to system)** — toggles `Swallow` (checkmark). Wheel only: the middle-button pair is not swallowed (see above).
 - **Start with Windows** — the `VolumeTray` value in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 - **Exit** — removes the icon and terminates the process.
 

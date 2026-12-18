@@ -8,6 +8,11 @@
 
 #define WIN32_LEAN_AND_MEAN
 
+// INITGUID: mingw-шапка uiautomation.h объявляет GUID'ы (CLSID_CUIAutomation,
+// IID_IUIAutomation) как extern; определения берём из того же заголовка при
+// включённом INITGUID — нужны для CoCreateInstance.
+#define INITGUID
+
 // Целевая ОС — Windows 10/11 (см. manifest.txt). В некоторых сборках MinGW
 // (напр. winlibs UCRT) значения по умолчанию ниже, из-за чего
 // SetProcessDpiAwarenessContext и GetCurrentProcessToken не объявляются.
@@ -22,6 +27,8 @@
 #include <winnt.h>
 #include <shellapi.h>
 #include <wininet.h>    // фоновая проверка обновлений через GitHub releases API
+#include <uiautomation.h> // UI Automation: отличение кнопок таскбара от пустого места
+#include <oleauto.h>     // BSTR/SysFreeString (имена элементов UIA)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>     // strstr/strchr/memcpy в разборе JSON релиза
@@ -44,8 +51,8 @@
 #define APP_NAME       L"VolumeTray"
 // Текущая версия. Должна совпадать с тегом последнего релиза GitHub
 // (v<версия>) — проверка обновлений сравнивает её с tag_name releases/latest.
-#define APP_VERSION_A  "1.1.1"
-#define APP_VERSION_W  L"1.1.1"
+#define APP_VERSION_A  "1.1.2"
+#define APP_VERSION_W  L"1.1.2"
 #define TRAY_UID       1u
 #define WM_TRAYICON    (WM_APP + 1)
 #define WM_TRAYWORK    (WM_APP + 2)   // событие мыши из hook -> обработка в WndProc
@@ -342,10 +349,13 @@ static BOOL PointInTaskbarBand(POINT p)
     return PtInRect(&mi.rcMonitor, p) && !PtInRect(&mi.rcWork, p);
 }
 
-// Окно «пустого места» панели задач. На Win11 WindowFromPoint часто возвращает
-// XAML-остров (island), а не сам Shell_TrayWnd. Считаем пустым местом, если
-// класс окна — таск-бар или island-класс И точка лежит в полосе таскбара.
-static BOOL IsEmptyTaskbarAt(POINT p)
+// Точка над shell-окном таскбара (полоса + класс). На Win11 WindowFromPoint
+// над кнопками и над пустым местом возвращает разные shell-классы
+// (Shell_TrayWnd, MSTaskSwWClass, XAML-остров), поэтому списком классов
+// «кнопку» от «пустого места» не отличишь — это делает UIA
+// (IsTaskbarButtonAt ниже). Список классов лишь подтверждает, что точка над
+// shell-таскбаром, а не над другим окном, перекрывающим полосу.
+static BOOL IsShellTaskbarAt(POINT p)
 {
     if (!PointInTaskbarBand(p)) return FALSE;
     HWND w = WindowFromPoint(p);
@@ -355,6 +365,7 @@ static BOOL IsEmptyTaskbarAt(POINT p)
     static const WCHAR* kTrayClasses[] = {
         L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd",
         L"XamlExplorerHostIslandWindow", L"TaskbarFrame", L"InputSite.WindowClass",
+        L"MSTaskSwWClass", L"TrayNotifyWnd",
     };
     for (size_t i = 0; i < sizeof(kTrayClasses) / sizeof(kTrayClasses[0]); i++)
         if (_wcsicmp(cls, kTrayClasses[i]) == 0) return TRUE;
@@ -363,7 +374,61 @@ static BOOL IsEmptyTaskbarAt(POINT p)
 
 static BOOL PointOnTaskbar(POINT p)
 {
-    return IsEmptyTaskbarAt(p) || PointInTaskbarBand(p);
+    return IsShellTaskbarAt(p) || PointInTaskbarBand(p);
+}
+
+// --- UI Automation: точка над кнопкой таскбара (кнопка приложения, Пуск,
+// Поиск, иконки трея) или над пустым местом (включая зазоры между кнопками).
+// На уровне окон кнопки и пустое место не отличишь (см. IsShellTaskbarAt),
+// а UIA-дерево отличишь: кнопка — ControlType.Button, у пустого места Button
+// нет ни в одной ячейке цепи до корня «Taskbar». Координаты: UIA использует
+// ФИЗИЧЕСКИЕ пиксели экрана — в процессе PerMonitorV2 те же, что у
+// MSLLHOOKSTRUCT.pt и GetMonitorInfoW. Вызывать только из message loop: COM
+// медленный, hook обязан вернуться за миллисекунды.
+static IUIAutomation* g_uia = NULL;
+static int g_uiaTried = 0;
+
+static void EnsureUia(void)
+{
+    if (g_uiaTried) return;
+    g_uiaTried = 1;
+    HRESULT hr = CoCreateInstance(CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
+                                  IID_IUIAutomation, (void**)&g_uia);
+    if (FAILED(hr) || !g_uia) {
+        g_uia = NULL;
+        if (g_debug) {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "uia: CoCreateInstance failed hr=0x%lx",
+                     (unsigned long)hr);
+            LogLine(buf);
+        }
+    }
+}
+
+static int IsTaskbarButtonAt(POINT p)
+{
+    EnsureUia();
+    if (!g_uia) return 0;   // UIA недоступен: считаем пустым местом (старое поведение)
+    IUIAutomationElement* el = NULL;
+    if (FAILED(g_uia->ElementFromPoint(p, &el)) || !el) return 0;
+    IUIAutomationTreeWalker* walker = NULL;
+    g_uia->get_ControlViewWalker(&walker);
+    int isButton = 0;
+    IUIAutomationElement* cur = el;
+    for (int i = 0; i < 8 && cur; i++) {
+        CONTROLTYPEID ct = 0;
+        cur->get_CurrentControlType(&ct);
+        long c = (long)ct;
+        int stop = (c == UIA_ButtonControlTypeId || c == UIA_SplitButtonControlTypeId ||
+                    c == UIA_MenuItemControlTypeId);
+        IUIAutomationElement* par = NULL;
+        if (walker && !stop) walker->GetParentElement(cur, &par);
+        cur->Release();
+        if (stop) { isButton = 1; break; }
+        cur = par;
+    }
+    if (walker) walker->Release();
+    return isButton;
 }
 
 // Экранное «шел-окно», которое не надо считать полноэкранным приложением.
@@ -433,13 +498,13 @@ static int VolumeWillHandle(POINT p)
     return IsFullscreenForeground() ? 0 : 1;
 }
 
-// Средняя кнопка: пара DOWN/UP обязана гаситься СИММЕТРИЧНО. В v1.0.0 гасился
-// только UP, а DOWN проходил в shell — explorer получал «кнопка нажата» без
-// «кнопка отпущена» и залипал в этом состоянии: при средней кнопке на иконках
-// таскбара ввод зависал (мышь и клавиатура через shell). Поэтому решение
-// принимается один раз при нажатии и переиспользуется при отпускании.
-static int g_midHandled = 0;   // громкость обработает нажатие (mute)
-static int g_midSwallow = 0;   // гасить всю пару (Down+Up)
+// Средняя кнопка: пара DOWN/UP ВСЕГДА проходит в shell (не гасится).
+// Симметричный пропуск не может оставить shell в состоянии «кнопка нажата» —
+// в v1.0.0 ввод зависал, потому что гасился только UP, а DOWN доходил до
+// shell. Решение о mute принимается при отпускании в message loop
+// (WM_TRAYWORK): над кнопкой (UIA) нажатие уходит самой кнопке, над пустым
+// местом отправляем mute. UIA в hook недопустим: COM медленный, а
+// LowLevelHooksTimeout тихо снимает hook.
 
 // Hook должен возвращаться за единицы миллисекунд: пока hook не вернулся,
 // shell (XAML-таскбар) не может обработать (dispatch) событие — при
@@ -453,26 +518,18 @@ static LRESULT CALLBACK MouseHook(int code, WPARAM wp, LPARAM lp)
 
     MSLLHOOKSTRUCT* ms = (MSLLHOOKSTRUCT*)lp;
 
-    if (wp == WM_MBUTTONDOWN || wp == WM_MBUTTONDBLCLK) {
-        // Нажатие: здесь принимается решение для всей пары кнопок.
-        g_midHandled = (g_middleMute && IsEmptyTaskbarAt(ms->pt)) ? 1 : 0;
-        g_midSwallow = (g_midHandled && g_swallow) ? 1 : 0;
-        if (g_midSwallow) return 1;   // UP будет погашен тем же решением
-    } else if (wp == WM_MBUTTONUP) {
-        // Отпускание: используем решение с нажатия — пара остаётся симметричной.
-        int handled = g_midHandled;
-        int swallow = g_midSwallow;
-        g_midHandled = 0;
-        g_midSwallow = 0;
+    if (wp == WM_MBUTTONUP) {
+        // Отпускание: событие уходит в message loop — там (не в hook) по UIA
+        // решается mute. Пара не гасится: shell сам обрабатывает кнопку
+        // (DOWN тоже проходит — симметрично).
         EventRec* rec = (EventRec*)malloc(sizeof(EventRec));
         if (rec) {
             rec->event = (int)wp;
             rec->pt = ms->pt;
             rec->delta = 0;
-            rec->handled = handled;
+            rec->handled = 1;
             if (!PostMessageW(g_hWnd, WM_TRAYWORK, 0, (LPARAM)rec)) free(rec);
         }
-        if (swallow) return 1;
     } else if (wp == WM_MOUSEWHEEL || wp == WM_MOUSEHWHEEL) {
         EventRec* rec = (EventRec*)malloc(sizeof(EventRec));
         if (rec) {
@@ -980,7 +1037,12 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         POINT p = rec->pt;
         if (passed) {
             if (rec->event == WM_MBUTTONUP) {
-                sent = SendVolumeKey(VK_VOLUME_MUTE);
+                // Mute только над пустым местом: над кнопкой таскбара (UIA-цепь
+                // до корня «Taskbar») нажатие уходит самой кнопке — мы не
+                // вмешиваемся. Проверка здесь, в message loop: COM может быть
+                // медленным.
+                if (g_middleMute && !IsTaskbarButtonAt(p))
+                    sent = SendVolumeKey(VK_VOLUME_MUTE);
             } else {
                 // Скорость = число нажатий на одно движение колеса.
                 // Реверс (галочка) меняет направление громкости. Знак скорости тоже
@@ -1002,7 +1064,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             snprintf(buf, sizeof(buf),
                      "event=%X pt=%ld,%ld passed=%d sent=%u swallow=%d",
                      rec->event, p.x, p.y, passed, sent,
-                     (passed && g_swallow) ? 1 : 0);
+                     (rec->event != WM_MBUTTONUP && passed && g_swallow) ? 1 : 0);
             LogLine(buf);
         }
         free(rec);
@@ -1203,6 +1265,10 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     }
 
     g_shellIconSize = GetShellIconSize();
+
+    // COM для UI Automation (отличие кнопок таскбара от пустого места): STA
+    // в главном потоке; вызовы UIA происходят в WndProc (message loop).
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
     g_uTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 

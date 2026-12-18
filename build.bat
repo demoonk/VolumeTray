@@ -36,7 +36,7 @@ rem    (MAKEINTRESOURCEA) and LoadIconW(IDI_APPICON) does not compile.
 rem -finput-charset=UTF-8: source files are UTF-8 (no BOM); the flag makes
 rem  wide L"" literals deterministic on any toolchain/locale, not just MinGW.
 rem -lwininet: background update check via the GitHub releases API.
-g++ -O2 -s -mwindows -municode -DUNICODE -D_UNICODE -Wall -finput-charset=UTF-8 -specs="%OUT%\no-default-manifest.specs" main.cpp app.res -o "%OUT%\VolumeTray.exe" -lshell32 -luser32 -lgdi32 -ladvapi32 -lwininet
+g++ -O2 -s -mwindows -municode -DUNICODE -D_UNICODE -Wall -finput-charset=UTF-8 -specs="%OUT%\no-default-manifest.specs" main.cpp app.res -o "%OUT%\VolumeTray.exe" -lshell32 -luser32 -lgdi32 -ladvapi32 -lwininet -lole32 -loleaut32
 if errorlevel 1 goto :fail
 
 echo OK: "%OUT%\VolumeTray.exe"
