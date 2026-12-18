@@ -44,7 +44,7 @@ Swallow=1
 Debug=1
 ```
 
-Values are read at startup and saved when toggled in the menu. Defaults for `Fullscreen`, `MiddleMute` and `Swallow` are `1`, for `Speed` and `Reverse` — `0`. `Debug=1` — log every mouse event to `%APPDATA%\VolumeTray.log` (point, whether the taskbar check passed, the `SendInput` result, whether the event was swallowed), `0` by default.
+Values are read at startup and saved when toggled in the menu. Defaults for `Fullscreen`, `MiddleMute` and `Swallow` are `1`, for `Speed` and `Reverse` — `0`. `Debug=1` — log every mouse event to `VolumeTray.log` next to the exe (fallback: `%APPDATA%`): point, whether the taskbar check passed, the `SendInput` result, whether the event was swallowed, `0` by default.
 
 `Speed` — the number of key presses per wheel notch, from `-6` to `+6`. `0` means **one step** (a value of 0 cannot mean "send nothing", so `n == 0 → n = 1`); the sign of `Speed` inverts the direction. `Reverse=1` — the "Reverse wheel" checkmark in the menu, changes the direction independently of the `Speed` sign; the two signs combine via XOR (`WM_TRAYWORK`, [main.cpp:860](main.cpp#L860)).
 
